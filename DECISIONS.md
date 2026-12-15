@@ -16,11 +16,22 @@ During initial codebase inspection, I noticed the following bugs, risks, and mis
 
 ## Assumptions
 
-- **Back-to-back bookings:** Treated intervals as half-open `[start, end)`, changing `overlaps()` from `<=` to `<` so adjacent bookings sharing an endpoint (e.g. `10:00–11:00` and `11:00–12:00`) do not overlap.
+- **Back-to-back bookings (Task 1):** Treated intervals as half-open `[start, end)`, changing `overlaps()` from `<=` to `<` so adjacent bookings sharing an endpoint (e.g. `10:00–11:00` and `11:00–12:00`) do not overlap.
+- **Weekends in `/suggest` (Task 2):** Saturday and Sunday return `200 OK` with `{"slots": []}` rather than `422`, so UI date navigation across weekends degrades cleanly.
+- **Requester vs. attendees in `/suggest` (Task 2):** Only `attendee_ids` are checked for cross-room conflicts ("No attendee has an overlapping booking in any room"), while `requester_id` is checked for existence and the `intern` / Board Room restriction. A requester who is also attending should be included in `attendee_ids`.
+- **Restricted room rule (Task 2):** An `intern` requester requesting the `Board Room` receives `403 Forbidden` (`"Interns cannot book the Board Room"`) rather than an empty `slots: []` list, so the caller/UI can distinguish a permission denial from a fully booked day. An `intern` may still be listed in `attendee_ids` when a non-intern books the Board Room.
+- **Cleaning buffer boundaries (Task 2):**
+  - Only meetings strictly longer than 60 minutes require a 15-minute cleaning buffer after them, and the buffer applies to **room** occupancy only (attendees can still have back-to-back meetings in other rooms).
+  - Both existing >60m bookings and candidate >60m slots enforce the 15-minute post-meeting buffer against other room bookings.
+  - A >60m meeting ending at `13:00` (buffer `13:00–13:15`) or at `18:30` (buffer `18:30–18:45`) is allowed as long as the room has no conflicting booking during the buffer, because the lunch and working-hours rules govern **meeting** intervals rather than cleaning.
+- **Timezone handling (Task 2):** `SuggestSlotOut` returns `+05:30` (IST) offsets, and `BookingIn.normalise_datetime` converts timezone-aware inputs to IST before storing naive IST datetimes so `/suggest` outputs can be posted directly to `POST /bookings`.
 
 ## Trade-offs
 
 - **Scope of Task 1:** Kept `POST /bookings` validation unchanged in PR 1 (aside from fixing `overlaps()`) so existing starter behavior and tests remain intact, documenting the missing validations above rather than changing unrelated endpoints prematurely.
+- **Grid scan vs. interval merging for `/suggest` (Task 2):** Used a 15-minute step scan across `09:30–18:30` (37 steps max, stopping at 3 matches) instead of interval-subtraction math. At most 37 candidates per day makes the scan trivial to read, maintain, and verify for all rules (lunch, buffers, attendee conflicts), at negligible CPU cost.
+- **`POST /rooms/{room_id}/suggest` vs. modifying `POST /bookings` (Task 2):** Kept the 7 suggestion rules scoped to `/suggest` rather than retroactively rejecting lunch/cleaning/intern-board-room on `POST /bookings` so existing booking API expectations and seeded fixtures remain unaffected. (In a real system, `intern` / Board Room and cleaning buffers should be enforced on `POST /bookings` too.)
+- **Fixed `+05:30` `timezone` vs. `ZoneInfo("Asia/Kolkata")` (Task 2):** Used `timezone(timedelta(hours=5, minutes=30))` instead of `ZoneInfo("Asia/Kolkata")` so tests and local runs never depend on OS/pip `tzdata` availability on Windows (India has no DST).
 
 ## With More Time
 
@@ -29,4 +40,5 @@ During initial codebase inspection, I noticed the following bugs, risks, and mis
 
 ## AI Usage
 
-- Used Antigravity (Gemini) to inspect the starter repo, locate the `<=` boundary bug in `backend/app/scheduling.py`, draft the regression test in `backend/tests/test_bookings.py`, and audit the codebase for the issue list above. All findings and code were verified directly against the source files and `pytest`.
+- Used Antigravity (Gemini) to inspect the starter repo, locate the `<=` boundary bug in `backend/app/scheduling.py`, draft tests, implement `find_available_slots` and `POST /rooms/{room_id}/suggest`, and audit the codebase for the issue list above.
+- **Where an initial AI-drafted expectation was wrong:** The first draft of `test_suggest.py` used a single long morning block (`09:30–13:00` and `09:30–18:00`) and expected slots immediately at `13:00` and `18:00`, as well as expecting `17:15–18:00` on `2026-12-07` in the Board Room without accounting for the >60m cleaning buffers (`13:00–13:15`, `18:00–18:15`) and Asha's `17:30–18:30` Huddle booking in `seed.py`. Running `pytest` caught those mismatches, confirming the scheduling logic handled both interactions accurately.
