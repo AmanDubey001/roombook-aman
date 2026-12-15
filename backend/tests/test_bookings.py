@@ -1,3 +1,15 @@
+from concurrent.futures import ThreadPoolExecutor
+import threading
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.db import Base, get_db
+from app.main import app
+from app.seed import seed
+
+
 def test_list_bookings_for_date(client):
     res = client.get("/bookings", params={"date": "2026-12-07"})
     assert res.status_code == 200
@@ -123,3 +135,56 @@ def test_back_to_back_bookings_allowed(client):
         },
     )
     assert before.status_code == 201
+
+
+def test_concurrent_overlapping_bookings_allow_only_one(tmp_path):
+    db_file = tmp_path / "concurrent.db"
+    engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False, "timeout": 10.0},
+    )
+    Base.metadata.create_all(bind=engine)
+    TestSession = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    with TestSession() as db:
+        seed(db)
+
+    def override_get_db():
+        db = TestSession()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    workers = 6
+    barrier = threading.Barrier(workers)
+
+    try:
+        with TestClient(app) as c:
+            def attempt(idx: int):
+                # Mix identical and partially overlapping slots on the same room.
+                start = "2026-12-10T10:00:00" if idx % 2 == 0 else "2026-12-10T10:30:00"
+                end = "2026-12-10T11:00:00" if idx % 2 == 0 else "2026-12-10T11:30:00"
+                barrier.wait(timeout=5)
+                return c.post(
+                    "/bookings",
+                    json={
+                        "room_id": 3,
+                        "creator_id": 1,
+                        "title": f"Race {idx}",
+                        "attendee_ids": [1],
+                        "start": start,
+                        "end": end,
+                    },
+                ).status_code
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                statuses = list(pool.map(attempt, range(workers)))
+            assert statuses.count(201) == 1
+            assert statuses.count(409) == workers - 1
+
+            bookings = c.get("/bookings", params={"date": "2026-12-10", "room_id": 3}).json()
+            assert len(bookings) == 1
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
